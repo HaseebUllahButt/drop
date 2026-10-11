@@ -3,11 +3,13 @@ import asyncio
 import contextlib
 import hmac
 import json
+import logging
 import os
 import re
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -32,6 +34,8 @@ LOCK = threading.RLock()
 SLOTS = threading.BoundedSemaphore(2)
 POOL = ThreadPoolExecutor(max_workers=2)
 PROXY = ""
+PROCESSES = set()
+LOGGER = logging.getLogger("clipdrop.downloader")
 
 
 def cleanup():
@@ -64,8 +68,12 @@ async def lifespan(app):
     task.cancel()
     with contextlib.suppress(asyncio.CancelledError):
         await task
-    server.shutdown()
+    with LOCK:
+        for process in PROCESSES:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
     POOL.shutdown(wait=True)
+    server.shutdown()
     shutil.rmtree(ROOT, ignore_errors=True)
 
 
@@ -83,7 +91,7 @@ class Inspect(BaseModel):
 
 class Download(BaseModel):
     video_id: str = Field(pattern=r"^[a-f0-9]{32}$")
-    quality: int = Field(ge=0, le=2160)
+    quality: int = Field(default=0, ge=0)
 
 
 def validate_url(url):
@@ -98,17 +106,27 @@ def validate_url(url):
 
 
 def base_args():
-    return ["yt-dlp", "--ignore-config", "--no-playlist", "--no-colors", "--socket-timeout", "20", "--retries", "2", "--fragment-retries", "2", "--js-runtimes", "node", "--proxy", PROXY]
+    return [sys.executable, "-m", "yt_dlp", "--ignore-config", "--no-playlist", "--no-colors", "--socket-timeout", "20", "--retries", "2", "--fragment-retries", "2", "--js-runtimes", "node", "--proxy", PROXY]
 
 
 def friendly_error(stderr):
-    lower = stderr.lower()
+    # Warnings can mention cookies/403 even when the actual failure is unrelated.
+    errors = [line for line in stderr.splitlines() if line.startswith("ERROR:")]
+    lower = "\n".join(errors or [stderr]).lower()
     if "unsupported url" in lower:
         return "This link isn't supported. Try the video's original public page."
-    if any(word in lower for word in ("private", "login", "sign in", "cookies", "bot", "age-restricted", "403")):
-        return "This platform requires sign-in or is restricting access. Try another public video."
     if "drm" in lower:
         return "This video is protected and cannot be downloaded."
+    if any(word in lower for word in ("not a bot", "confirm you're not a bot", "confirm you’re not a bot")):
+        return "The platform blocked this anonymous request. Wait a little and try again."
+    if any(word in lower for word in ("private video", "login required", "sign in", "log in", "age-restricted")):
+        return "This video requires an account or age verification on the original site. Try a public video."
+    if "403" in lower:
+        return "The platform refused the video stream (403). Try downloading again to request a fresh stream."
+    if "requested format is not available" in lower:
+        return "That resolution is currently unavailable. Reload the link or choose another resolution."
+    if "postprocessing" in lower:
+        return "The video downloaded, but its audio and video could not be merged. Try another resolution."
     return "The platform couldn't provide this video. It may be unavailable or temporarily restricted."
 
 
@@ -116,6 +134,8 @@ def run(args, timeout=90, directory=None):
     # No shell, user config, cookies, or inherited proxy bypass.
     environment = {k: v for k, v in os.environ.items() if k.lower() not in ("no_proxy", "http_proxy", "https_proxy", "all_proxy")}
     process = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True, env=environment)
+    with LOCK:
+        PROCESSES.add(process)
     stopped = threading.Event()
     def stop():
         with contextlib.suppress(ProcessLookupError):
@@ -137,7 +157,13 @@ def run(args, timeout=90, directory=None):
     finally:
         stopped.set()
         watcher.join(timeout=1)
+        with LOCK:
+            PROCESSES.discard(process)
     if process.returncode:
+        errors = [line for line in error.splitlines() if line.startswith("ERROR:")]
+        diagnostic = "\n".join(errors) or "yt-dlp exited without an error message"
+        LOGGER.warning("yt-dlp failed (%s): %s", process.returncode,
+                       re.sub(r"https?://\S+", "[URL]", diagnostic)[:1000])
         raise HTTPException(422, friendly_error(error))
     return output
 
@@ -156,7 +182,7 @@ def inspect_video(url):
         if not formats:
             raise HTTPException(422, "No downloadable video format was found.")
         heights = [int(f["height"]) for f in formats if f.get("height")]
-        qualities = sorted({h for h in heights if h <= 2160}, reverse=True) or [0]
+        qualities = sorted({h for h in heights if h > 0}, reverse=True) or [0]
         key = uuid.uuid4().hex
         thumbnail = info.get("thumbnail")
         if thumbnail:
@@ -194,15 +220,21 @@ def update_job(key, **values):
         JOBS[key].update(values, updated=time.time())
 
 
+def format_selector(quality):
+    height = f"[height={quality}]" if quality else ""
+    protocol = "[protocol~='^(https?|m3u8_native)$']"
+    return f"bv*{height}{protocol}+ba{protocol}/b{height}{protocol}"
+
+
 def download_job(key, video, quality):
     directory = ROOT / key
     directory.mkdir()
     try:
         update_job(key, status="downloading", progress=0)
-        height = f"[height<={quality}]" if quality else ""
-        protocol = "[protocol~='^(https?|m3u8_native)$']"
-        selector = f"bv*{height}{protocol}+ba{protocol}/b{height}{protocol}"
-        run(base_args() + ["--format", selector, "--downloader", "native", "--no-progress", "--max-filesize", str(MAX_BYTES), "--merge-output-format", "mp4/mkv", "--restrict-filenames", "--output", str(directory / "video.%(ext)s"), "--", video["url"]], timeout=600, directory=directory)
+        selector = format_selector(quality)
+        # Probe candidate streams so yt-dlp skips refused URLs while preserving
+        # the requested resolution. No account or browser cookies are used.
+        run(base_args() + ["--format", selector, "--format-sort", "res,vcodec:h264,acodec:aac", "--check-formats", "--downloader", "native", "--no-progress", "--max-filesize", str(MAX_BYTES), "--merge-output-format", "mp4/mkv", "--restrict-filenames", "--output", str(directory / "video.%(ext)s"), "--", video["url"]], timeout=600, directory=directory)
         files = [p for p in directory.iterdir() if p.is_file() and p.suffix.lower() in (".mp4", ".mkv", ".webm", ".mov")]
         if len(files) != 1 or not 0 < files[0].stat().st_size <= MAX_BYTES:
             raise HTTPException(422, "The video could not be prepared within the 500 MB limit.")
@@ -222,7 +254,7 @@ def create_job(body: Download):
         video = VIDEOS.get(body.video_id)
         if not video:
             raise HTTPException(410, "This video preview has expired. Paste the link again.")
-        if body.quality not in video["qualities"]:
+        if body.quality != 0 and body.quality not in video["qualities"]:
             raise HTTPException(400, "Choose an available quality.")
         if len(JOBS) >= 20 or not SLOTS.acquire(blocking=False):
             raise HTTPException(429, "The service is busy. Try again later.")

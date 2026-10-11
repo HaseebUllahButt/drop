@@ -53,6 +53,9 @@ export default defineConfig(async ({ command }) => {
 
   return {
     server: {
+      // Vite 8.0.13 recursively forwards its own errors when the HMR socket
+      // fails to connect. Keep errors in the browser without forwarding them.
+      forwardConsole: false,
       ...(managedLinux
         ? { host: "0.0.0.0", allowedHosts: ["terminal.local"] }
         : {}),

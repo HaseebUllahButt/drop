@@ -7,7 +7,7 @@ async function proxy(request: Request, context: { params: Promise<{ path: string
   if (!valid) return Response.json({ detail: "Not found." }, { status: 404 });
   if (request.method === "POST" && request.headers.get("Origin") !== new URL(request.url).origin) return Response.json({ detail: "Request origin is not allowed." }, { status: 403 });
   const config = env as unknown as { DOWNLOADER_URL?: string; DOWNLOADER_API_KEY?: string };
-  if (!config.DOWNLOADER_URL || !config.DOWNLOADER_API_KEY) return Response.json({ detail: "Downloads aren’t available yet. The download service is waiting to be connected." }, { status: 503 });
+  if (!config.DOWNLOADER_URL || !config.DOWNLOADER_API_KEY) return Response.json({ detail: "The local downloader is not running. Start the app with npm run local." }, { status: 503 });
   let body: string | undefined;
   if (request.method === "POST") {
     if (!request.headers.get("content-type")?.includes("application/json")) return Response.json({ detail: "Expected JSON." }, { status: 415 });
@@ -20,7 +20,8 @@ async function proxy(request: Request, context: { params: Promise<{ path: string
     const upstream = new URL(config.DOWNLOADER_URL);
     if (upstream.protocol !== "https:" && !["localhost", "127.0.0.1"].includes(upstream.hostname)) throw new Error("HTTPS required");
     upstream.pathname = `${upstream.pathname.replace(/\/$/, "")}/${route}`;
-    const result = await fetch(upstream, { method: request.method, headers: { Authorization: `Bearer ${config.DOWNLOADER_API_KEY}`, ...(body ? { "Content-Type": "application/json" } : {}) }, body, redirect: "error", signal: AbortSignal.timeout(95_000) });
+    const result = await fetch(upstream, { method: request.method, headers: { Authorization: `Bearer ${config.DOWNLOADER_API_KEY}`, ...(body ? { "Content-Type": "application/json" } : {}) }, body, redirect: "manual", signal: AbortSignal.timeout(route.startsWith("files/") ? 3_600_000 : 95_000) });
+    if (result.status >= 300 && result.status < 400) throw new Error("Unexpected backend redirect");
     const headers = new Headers({ "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" });
     for (const name of ["content-type", "content-disposition", "content-length"]) { const value = result.headers.get(name); if (value) headers.set(name, value); }
     return new Response(result.body, { status: result.status, headers });
